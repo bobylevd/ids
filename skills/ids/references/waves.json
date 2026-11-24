@@ -1,4 +1,8 @@
 {
+ "profiles": {
+  "quick": {"depth": 0, "budget": 0},
+  "standard": {"depth": 2, "budget": 30}
+ },
  "classes": {
   "intrusion": ["activity", "edge", "api", "identity", "db", "history"],
   "fraud": ["activity", "identity", "db", "history"],

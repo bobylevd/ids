@@ -58,7 +58,7 @@ class LedgerTest(unittest.TestCase):
     def edge_result(self):
         return {
             "units": [{"id": "U2", "status": "answered", "answer": "1.18M GET / from 8,038 IPs",
-                       "evidence": EVIDENCE,
+                       "outcome": "found", "evidence": EVIDENCE,
                        "sources": [{"source": "ch-aws", "from": "2026-11-22", "to": "2026-11-23", "status": "done"},
                                    {"source": "athena", "from": "2026-10-01", "to": "2026-10-24",
                                     "status": "skipped"}]}],
@@ -72,7 +72,7 @@ class LedgerTest(unittest.TestCase):
                          "scope": "incident", "file": "infra: waf.py"},
                         {"text": "Farm 331", "owner": "partner", "priority": "P0", "list": "ops",
                          "scope": "elsewhere"}],
-            "new_units": [{"lane": "payments", "question": "Did callbacks fail?"}],
+            "new_units": [{"lane": "payments", "question": "Did callbacks fail?", "from": "U2", "why": "impact"}],
             "notes": [{"source": "ch-aws", "fact": "a pod restart cuts a result", "how": "count check"}],
         }
 
@@ -87,7 +87,7 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertIn("NEW-INDICATOR ip 1.2.3.4 actor", done.stdout)
         self.assertIn("KNOWN ip 1.2.3.4: not-actor in 2026-11-01-old", done.stdout)
-        self.assertIn("gap: Finish athena", done.stdout)
+        self.assertIn("gap: Finish athena 2026-10-01 -> 2026-10-24 (skipped) for U2", done.stdout)
         self.assertIn("payments: Did callbacks fail?", done.stdout)
         self.assertIn("VERIFY F1 I1", done.stdout)
         report = (self.incidents / "incident-2026-11-24-test-flood.md").read_text()
@@ -156,7 +156,7 @@ class LedgerTest(unittest.TestCase):
 
     def test_quick_profile_defers_follow_up(self):
         ledger = self.ledger()
-        ledger["incident"]["profile"] = "quick"
+        ledger["incident"].update(profile="quick", depth=0)
         (self.work / "ledger.json").write_text(json.dumps(ledger))
         self.run_ok("start", "edge", "sonnet", "U2")
         self.merge("edge", self.edge_result())
@@ -186,6 +186,95 @@ class LedgerTest(unittest.TestCase):
         self.assertIn("REGISTRY 0 rows", self.run_ok("learn"))
         self.assertEqual(len((self.config / "indicators.tsv").read_text().splitlines()), 3)
 
+    def answer(self, unit, outcome, sources=()):
+        return {"id": unit, "status": "answered", "answer": "a", "outcome": outcome, "evidence": EVIDENCE,
+                "sources": [{"source": s, "from": "a", "to": "b", "status": st} for s, st in sources]}
+
+    def test_a_clear_answer_opens_no_unit(self):
+        self.run_ok("start", "edge", "sonnet", "U2")
+        done = self.merge("edge", {"units": [self.answer("U2", "clear")],
+                                   "new_units": [{"lane": "api", "question": "q", "from": "U2", "why": "actor"}]})
+        self.assertIn("INVALID new unit 1: only an answered unit with the outcome found opens a unit", done.stdout)
+        bad = self.merge("edge", {"units": [self.answer("U2", "found")],
+                                  "new_units": [{"lane": "api", "question": "q", "from": "U2", "why": "traffic"}]})
+        self.assertIn("why is one of actor, impact, cause", bad.stdout)
+        self.assertIn("a flaw needs where", self.merge("edge", {"units": [self.answer("U2", "clear")],
+            "new_units": [{"lane": "code-audit", "question": "q", "from": "U2", "why": "flaw"}]}).stdout)
+        self.assertIn("a flaw opens only a code-audit or exposure unit", self.merge("edge", {
+            "units": [self.answer("U2", "clear")],
+            "new_units": [{"lane": "db", "question": "q", "from": "U2", "why": "flaw", "where": "a.py:1"}]}).stdout)
+        flaw = self.merge("edge", {"units": [self.answer("U2", "clear")],
+                                   "new_units": [{"lane": "code-audit", "question": "Headers stripped?",
+                                                  "from": "U2", "why": "flaw", "where": "Gateway.java:61"}]})
+        self.assertEqual(flaw.returncode, 0, flaw.stdout)
+        self.assertEqual(self.ledger()["units"][-1]["where"], "Gateway.java:61")
+        self.assertIn("INVALID unit from U1: only an answered unit", self.run_ledger(
+            "unit", "api", "q", "--from", "U1", "--why", "actor").stdout)
+
+    def test_depth_repeats_gaps_and_access(self):
+        self.run_ok("start", "edge", "sonnet", "U2", "U3")
+        done = self.merge("edge", {
+            "units": [self.answer("U2", "found", [("athena", "timeout"), ("prod-db", "no-access")]),
+                      self.answer("U3", "found", [("athena", "skipped"), ("prod-db", "no-access")])],
+            "new_units": [{"lane": "api", "question": "Who  called?", "from": "U2", "why": "actor"},
+                          {"lane": "api", "question": "who called?", "from": "U3", "why": "actor"}]})
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("REPEAT api: who called?", done.stdout)
+        units = self.ledger()["units"]
+        gaps = [u for u in units if u["lane"] == "gap"]
+        asks = [u for u in units if u["lane"] == "user"]
+        self.assertEqual(len(gaps), 1)
+        self.assertTrue(gaps[0]["question"].endswith("for U2, U3"))
+        self.assertEqual(asks[0]["question"], "Grant read access to prod-db (no-access) for U2, U3?")
+        self.assertEqual(len(asks), 1)
+
+        ledger = self.ledger()
+        ledger["incident"]["depth"] = 1
+        (self.work / "ledger.json").write_text(json.dumps(ledger))
+        api = next(u for u in units if u["lane"] == "api")
+        self.run_ok("start", "api", "sonnet", api["id"], gaps[0]["id"])
+        done = self.merge("api", {"units": [self.answer(api["id"], "found"),
+                                            self.answer(gaps[0]["id"], "clear", [("athena", "timeout")])],
+                                  "new_units": [{"lane": "db", "question": "Rows?", "from": api["id"],
+                                                 "why": "actor"}]})
+        self.assertIn("DEFERRED", done.stdout)
+        units = self.ledger()["units"]
+        self.assertEqual(len([u for u in units if u["lane"] == "gap"]), 1)
+        self.assertEqual(units[-1]["depth"], 2)
+        self.assertEqual(units[-1]["root"], "U2")
+        self.assertIn("DEFERRED 1 units over depth 1", self.run_ok("next"))
+
+    def test_known_items_text_limit_and_user_facts(self):
+        registry = json.loads((self.incidents / "open-items.json").read_text())
+        registry["items"].append({"id": "O1", "status": "OPEN", "note": "", "updated": "", "refs": [],
+                                  "list": "ops", "group": "", "text": "Закрыть sg-060e64c4cff1dc36f для 3.78.164.59",
+                                  "owner": "infra", "priority": "P1", "file": ""})
+        (self.incidents / "open-items.json").write_text(json.dumps(registry))
+        self.run_ok("start", "edge", "sonnet", "U2")
+        action = {"text": "Close sg-060e64c4cff1dc36f on 3.78.164.59 (2026-11-23)", "owner": "infra",
+                  "priority": "P1", "list": "ops", "scope": "incident"}
+        done = self.merge("edge", {"units": [self.answer("U2", "found")], "actions": [action],
+                                   "findings": [{"section": "detail", "title": "t", "text": "x" * 301,
+                                                 "evidence": EVIDENCE}]})
+        self.assertIn('like O1 (OPEN)', done.stdout)
+        self.assertIn("text longer than 300 characters", done.stdout)
+        done = self.merge("edge", {"units": [self.answer("U2", "found")], "actions": [{**action, "item": "O1"}],
+                                   "findings": [{"section": "exposure", "title": "CH", "time": "2026-11-23",
+                                                 "text": "port 8123 open, other box 10.1.9.200", "new": True,
+                                                 "evidence": EVIDENCE}]})
+        self.assertEqual(done.returncode, 0, done.stdout)
+        report = (self.incidents / "incident-2026-11-24-test-flood.md").read_text()
+        self.assertIn("| [O1](open-items-ops.md) | Close sg-060e64c4cff1dc36f", report)
+        self.assertNotIn("| A1 |", report)
+        self.assertIn("1 linked to an item", self.items("merge", str(self.work)))
+
+        ask = self.run_ok("ask", "Is operator 143547 (platform) staff?").split()[1].rstrip(":")
+        self.assertIn("INVALID --value needs --verdict", self.run_ledger(
+            "answer", ask, "yes", "--value", "account:operator 143547 (platform)").stdout)
+        self.assertIn("REGISTRY 1 rows: not-actor", self.run_ok(
+            "answer", ask, "yes, our staff", "--value", "account:operator 143547 (platform)",
+            "--verdict", "not-actor"))
+        self.assertIn("account\toperator 143547 (platform)\tnot-actor", (self.config / "indicators.tsv").read_text())
 
     def test_open_items_and_prune(self):
         self.run_ok("start", "edge", "sonnet", "U2")

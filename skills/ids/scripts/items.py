@@ -77,6 +77,12 @@ def cmd_merge(args):
                                      "text": action["text"], "owner": action["owner"],
                                      "priority": action["priority"], "file": action.get("file", "")})
             added += 1
+    for finding in ledger["findings"]:
+        if finding.get("item") and not has_ref(finding["id"]):
+            item = by_id(registry["items"], finding["item"])
+            item["refs"].append({"incident": incident, "action": finding["id"], "link": f"incident-{incident}.md"})
+            item["updated"] = today()
+            linked += 1
     for unit in ledger["units"]:
         if unit.get("blocked_by") == "user" and not has_ref(unit["id"]):
             add(unit["id"], f"incident-{incident}.md", {"list": "ops", "group": "", "text": unit["question"],

@@ -46,7 +46,7 @@ Code and IaC locations, dry-run commands, git rules (who commits, pushes, applie
 Incident owner, support, external providers.
 
 ## Decisions
-Standing answers of the user, one per line: paid scans, access grants for the lanes, blocks, live checks. The orchestrator applies them without a question.
+Standing answers of the user, one line per source: access grants for the lanes, paid scans, user runs. The orchestrator applies them without a question. Answers about accounts, IPs and hosts are rows of `indicators.tsv`.
 
 ## Known good
 Own egress IPs, staff VPN and QA ranges, partner tooling, monitors, provider callback IPs. The `verify` lane checks an `actor` verdict against this list.

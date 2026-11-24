@@ -9,6 +9,7 @@ It checks each lane result, plans the follow-up units and writes the report
 import argparse
 import csv
 import json
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +20,9 @@ VERIFIED_SECTIONS = ("impact", "cause", "exposure")
 BLOCKED_BY = ("no-data", "owner", "user")
 SOURCE_STATUS = ("done", "timeout", "skipped", "no-access")
 VERDICTS = ("actor", "probable", "not-actor")
+OUTCOMES = ("found", "clear")
+WHY = ("actor", "impact", "cause", "flaw")
+FLAW_LANES = ("code-audit", "exposure")
 PRIORITIES = ("P0", "P1", "P2", "P3")
 INCIDENT_FIELDS = (
     "title", "severity", "status", "exposure", "owner", "first_activity", "detected",
@@ -32,6 +36,35 @@ HEADER = (
     ("systems", "Systems"), ("notification", "Notification"),
 )
 REGISTRY_COLUMNS = ("type", "value", "verdict", "incident", "first_seen", "last_seen", "note")
+MAX_TEXT = 300
+DATE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+VERSION = re.compile(r"^v?\d+\.\d+\.\d+$")
+
+
+def identifiers(text):
+    """IPs, resource IDs, file names and account numbers: the same in every language and wording."""
+    out = set()
+    for token in re.findall(r"[\w][\w.:/-]*[\w]", str(text)):
+        token = token.lower()
+        if DATE.match(token) or VERSION.match(token) or token.startswith("0.0.0.0"):
+            continue
+        digits = sum(c.isdigit() for c in token)
+        if (digits and len(token) >= 5) or (re.search(r"[._/]", token) and len(token) >= 8) \
+                or token.count("-") >= 2:
+            out.add(token)
+    return out
+
+
+def like_item(registry, text):
+    """The open item that names the same things, or None."""
+    ids = identifiers(text)
+    if not ids:
+        return None
+    for item in registry["items"]:
+        shared = ids & identifiers(" ".join((item["text"], item.get("note", ""), item.get("file", ""))))
+        if len(shared) >= min(2, len(ids)):
+            return item
+    return None
 
 
 def now():
@@ -66,16 +99,73 @@ def new_id(records, prefix):
     return f"{prefix}{max(numbers, default=0) + 1}"
 
 
-def add_unit(ledger, lane, question, origin="", status="planned"):
-    unit = {"id": new_id(ledger["units"], "U"), "lane": lane, "question": question,
-            "status": status, "origin": origin}
+def add_unit(ledger, lane, question, parent=None, status="planned"):
+    unit_id = new_id(ledger["units"], "U")
+    unit = {"id": unit_id, "lane": lane, "question": question, "status": status,
+            "origin": parent["id"] if parent else "", "root": parent["root"] if parent else unit_id,
+            "depth": parent["depth"] + 1 if parent else 0}
     ledger["units"].append(unit)
     return unit
 
 
-def follow_up(ledger, lane, question, origin):
-    status = "deferred" if ledger["incident"]["profile"] == "quick" else "planned"
-    return add_unit(ledger, lane, question, origin, status)
+def same_question(a, b):
+    return " ".join(a.lower().split()) == " ".join(b.lower().split())
+
+
+def follow_up(ledger, lane, question, parent):
+    """Plan a unit that a finished unit opens. Returns the unit, or None for a repeat."""
+    if any(u["lane"] == lane and same_question(u["question"], question) for u in ledger["units"]):
+        return None
+    deep = parent["depth"] + 1 > ledger["incident"]["depth"]
+    return add_unit(ledger, lane, question, parent, "deferred" if deep else "planned")
+
+
+def ask_access(ledger, source, unit):
+    """One access question to the user per source; it lists each unit that waits for the source."""
+    ask = next((u for u in ledger["units"] if u["lane"] == "user" and u.get("source") == source
+                and u["status"] == "blocked"), None)
+    if not ask:
+        ask = add_unit(ledger, "user", "", status="blocked")
+        ask.update(blocked_by="user", note=f"asked {now()}", source=source, waiting=[])
+    if unit["id"] not in ask["waiting"]:
+        ask["waiting"].append(unit["id"])
+    ask["question"] = f"Grant read access to {source} (no-access) for {', '.join(ask['waiting'])}?"
+    return ask
+
+
+def finish_source(ledger, row, unit):
+    """A source that a unit did not finish: one gap unit per source, one access question per source.
+    A gap unit is the last try: its own unfinished source opens nothing."""
+    if unit["lane"] == "gap":
+        return None
+    if row["status"] == "no-access":
+        return ask_access(ledger, row["source"], unit)
+    gap = next((u for u in ledger["units"] if u["lane"] == "gap" and u.get("source") == row["source"]
+                and u["status"] in ("planned", "running")), None)
+    if gap:
+        gap["question"] += f", {unit['id']}"
+        return gap
+    gap = follow_up(ledger, "gap", f"Finish {row['source']} {row['from']} -> {row['to']} ({row['status']}) "
+                    f"for {unit['id']}", unit)
+    if gap:
+        gap["source"] = row["source"]
+    return gap
+
+
+def opens(parent, lane, why, flaw_at, where, errors):
+    """A follow-up needs an answered parent whose outcome is found.
+    A named code or config flaw opens a code-audit or exposure unit after any answer."""
+    if why not in WHY:
+        errors.append(f"{where}: why is one of {', '.join(WHY)}")
+    elif why == "flaw":
+        if lane not in FLAW_LANES:
+            errors.append(f"{where}: a flaw opens only a {' or '.join(FLAW_LANES)} unit")
+        if not flaw_at:
+            errors.append(f"{where}: a flaw needs where (file:line or config key)")
+        if not parent or parent["status"] != "answered":
+            errors.append(f"{where}: only an answered unit opens a unit")
+    elif not parent or parent["status"] != "answered" or parent.get("outcome") != "found":
+        errors.append(f"{where}: only an answered unit with the outcome found opens a unit")
 
 
 def find(records, record_id):
@@ -133,8 +223,8 @@ def check_result(work, ledger, result, errors):
     seen = set()
     for r in result.get("units", []):
         where = f"unit {r.get('id')}"
-        if not fields(r, ("id", "status"), ("answer", "evidence", "blocked_by", "owner", "note", "sources"),
-                      where, errors):
+        if not fields(r, ("id", "status"),
+                      ("answer", "outcome", "evidence", "blocked_by", "owner", "note", "sources"), where, errors):
             continue
         if r["id"] not in owned or r["id"] in seen:
             errors.append(f"{where}: not a running unit of this lane, or given two times")
@@ -142,6 +232,10 @@ def check_result(work, ledger, result, errors):
         if r["status"] == "answered":
             if not r.get("answer"):
                 errors.append(f"{where}: no answer")
+            elif len(r["answer"]) > MAX_TEXT:
+                errors.append(f"{where}: answer longer than {MAX_TEXT} characters")
+            if r.get("outcome") not in OUTCOMES:
+                errors.append(f"{where}: outcome is found or clear")
             check_evidence(work, r.get("evidence"), where, errors)
         elif r["status"] == "blocked":
             if r.get("blocked_by") not in BLOCKED_BY or not r.get("note"):
@@ -157,9 +251,26 @@ def check_result(work, ledger, result, errors):
     for unit_id in sorted(owned - seen):
         errors.append(f"unit {unit_id}: no result")
 
+    registry = open_items(work)
+
+    def known(r, where):
+        if r.get("item"):
+            if not find(registry["items"], r["item"]):
+                errors.append(f"{where}: no open item {r['item']}")
+        elif not r.get("new"):
+            item = like_item(registry, r["text"])
+            if item:
+                errors.append(f"{where}: like {item['id']} ({item['status']}) \"{item['text'][:120]}\"; "
+                              "give \"item\" for the same issue or \"new\": true for another one")
+
     for n, r in enumerate(result.get("findings", []), 1):
         where = f"finding {n}"
-        if fields(r, ("section", "title", "text", "evidence"), ("time", "gained", "at_risk", "key"), where, errors):
+        if fields(r, ("section", "title", "text", "evidence"), ("time", "gained", "at_risk", "key", "item", "new"),
+                  where, errors):
+            if len(r["text"]) > MAX_TEXT:
+                errors.append(f"{where}: text longer than {MAX_TEXT} characters")
+            if r["section"] == "exposure":
+                known(r, where)
             if r["section"] not in SECTIONS:
                 errors.append(f"{where}: section is one of {', '.join(SECTIONS)}")
             if r["section"] in ("timeline", "exposure") and not r.get("time"):
@@ -173,14 +284,22 @@ def check_result(work, ledger, result, errors):
             check_evidence(work, r["evidence"], where, errors)
     for n, r in enumerate(result.get("actions", []), 1):
         where = f"action {n}"
-        if fields(r, ("text", "owner", "priority", "list", "scope"), ("file", "due", "evidence"), where, errors):
+        if fields(r, ("text", "owner", "priority", "list", "scope"), ("file", "due", "evidence", "item", "new"),
+                  where, errors):
+            if len(r["text"]) > MAX_TEXT:
+                errors.append(f"{where}: text longer than {MAX_TEXT} characters")
+            known(r, where)
             if r["priority"] not in PRIORITIES or r["list"] not in ("dev", "ops") \
                     or r["scope"] not in ("incident", "elsewhere"):
                 errors.append(f"{where}: priority P0-P3, list dev/ops, scope incident/elsewhere")
             if r.get("evidence"):
                 check_evidence(work, r["evidence"], where, errors)
+    answered = {r.get("id"): {"status": r.get("status"), "outcome": r.get("outcome")}
+                for r in result.get("units", []) if isinstance(r, dict)}
     for n, r in enumerate(result.get("new_units", []), 1):
-        fields(r, ("lane", "question"), ("why",), f"new unit {n}", errors)
+        where = f"new unit {n}"
+        if fields(r, ("lane", "question", "from", "why"), ("where",), where, errors):
+            opens(answered.get(r["from"]), r["lane"], r["why"], r.get("where"), where, errors)
     for r in result.get("verdicts", []):
         where = f"verdict {r.get('id')}"
         if not fields(r, ("id", "state"), ("note", "verdict"), where, errors):
@@ -200,7 +319,6 @@ def check_result(work, ledger, result, errors):
         fields(r, ("what", "created"), ("removed",), f"resource {n}", errors)
     if "incident" in result:
         fields(result["incident"], (), INCIDENT_FIELDS, "incident", errors)
-    registry = open_items(work) if result.get("items") else {}
     for n, r in enumerate(result.get("items", []), 1):
         where = f"item link {n}"
         if not fields(r, (), ("action", "item", "group", "status", "note"), where, errors):
@@ -230,6 +348,10 @@ def cmd_init(args):
         "lanes": [], "units": [], "indicators": [], "findings": [], "actions": [],
         "resources": [], "notes": [], "item_updates": [],
     }
+    profile = waves["profiles"][args.profile]
+    ledger["incident"]["depth"] = profile["depth"]
+    if args.budget is None:
+        ledger["incident"]["budget"] = profile["budget"]
     for lane in waves["classes"][args.cls]:
         add_unit(ledger, lane, waves["lanes"][lane])
     save(work, ledger)
@@ -252,9 +374,24 @@ def cmd_resume(args):
 
 def cmd_unit(args):
     ledger = load(args.work)
-    unit = add_unit(ledger, args.lane, args.question)
+    if not args.parent:
+        unit = add_unit(ledger, args.lane, args.question)
+    else:
+        parent = find(ledger["units"], args.parent)
+        errors = []
+        if args.lane != "gap":
+            opens(parent, args.lane, args.why, args.where, f"unit from {args.parent}", errors)
+        elif not parent:
+            errors.append(f"no unit {args.parent}")
+        if errors:
+            stop([f"INVALID {e}" for e in errors])
+        unit = follow_up(ledger, args.lane, args.question, parent)
+        if not unit:
+            stop([f"REPEAT {args.lane}: {args.question}"])
+        if args.where:
+            unit["where"] = args.where
     save(args.work, ledger)
-    print(f"PLANNED {unit['id']} {unit['lane']}: {unit['question']}")
+    print(f"{unit['status'].upper()} {unit['id']} {unit['lane']}: {unit['question']}")
 
 
 def cmd_start(args):
@@ -290,11 +427,15 @@ def cmd_merge(args):
         unit.update({k: v for k, v in r.items() if k != "id"})
         for row in r.get("sources", []):
             if row["status"] != "done":
-                question = (f"Finish {row['source']} {row['from']} -> {row['to']} ({row['status']}) "
-                            f"for: {unit['question']}")
-                follow_up(ledger, "gap", question, unit["id"])
+                finish_source(ledger, row, unit)
     for r in result.get("new_units", []):
-        follow_up(ledger, r["lane"], r["question"], lane)
+        unit = follow_up(ledger, r["lane"], r["question"], by_id(ledger["units"], r["from"]))
+        if unit and r.get("where"):
+            unit["where"] = r["where"]
+        if not unit:
+            out.append(f"REPEAT {r['lane']}: {r['question']}")
+        elif unit["status"] == "deferred":
+            out.append(f"DEFERRED {unit['id']} {unit['lane']} (depth {unit['depth']}): {unit['question']}")
 
     registry = read_registry(ledger)
     for r in result.get("indicators", []):
@@ -303,7 +444,7 @@ def cmd_merge(args):
             out.append(f"CONFLICT {r['type']} {r['value']}: {old['verdict']} ({old['lane']}) "
                        f"against {r['verdict']} ({lane})")
             add_unit(ledger, "verify", f"Give one verdict for {r['type']} {r['value']}: "
-                     f"{old['verdict']} ({old['lane']}) against {r['verdict']} ({lane})", old["id"])
+                     f"{old['verdict']} ({old['lane']}) against {r['verdict']} ({lane})")["origin"] = old["id"]
         elif old:
             old["first_seen"] = min(old["first_seen"], r["first_seen"])
             old["last_seen"] = max(old["last_seen"], r["last_seen"])
@@ -359,10 +500,23 @@ def cmd_answer(args):
     unit = find(ledger["units"], args.unit)
     if not unit or unit.get("blocked_by") != "user":
         stop([f"INVALID {args.unit} does not wait for the user"])
+    if args.value and args.verdict not in VERDICTS:
+        stop([f"INVALID --value needs --verdict ({', '.join(VERDICTS)})"])
     unit.update(status="answered", answer=f"User ({now()}): {args.answer}")
     del unit["blocked_by"]
     save(args.work, ledger)
     print(f"ANSWERED {unit['id']}")
+    if args.value:
+        day = now()[:10]
+        path = Path(ledger["incident"]["config"]) / "indicators.tsv"
+        with path.open("a", newline="") as handle:
+            writer = csv.DictWriter(handle, REGISTRY_COLUMNS, delimiter="\t", lineterminator="\n")
+            for value in args.value:
+                kind, _, text = value.partition(":")
+                writer.writerow({"type": kind, "value": text, "verdict": args.verdict,
+                                 "incident": ledger["incident"]["id"], "first_seen": day, "last_seen": day,
+                                 "note": f"user {day}: {args.answer}"[:MAX_TEXT]})
+        print(f"REGISTRY {len(args.value)} rows: {args.verdict}")
 
 
 def cmd_resource(args):
@@ -394,6 +548,9 @@ def print_next(ledger):
     budget = ledger["incident"]["budget"]
     if budget:
         lines.append(f"BUDGET {budget - len(ledger['lanes'])} lanes left")
+    deferred = sum(u["status"] == "deferred" for u in ledger["units"])
+    if deferred:
+        lines.append(f"DEFERRED {deferred} units over depth {ledger['incident']['depth']} (report Appendix E)")
     if not ids and not running and not any(u["status"] == "planned" for u in ledger["units"]):
         lines.append("IDLE no open unit and no record to verify")
     print("\n".join(lines))
@@ -525,7 +682,7 @@ def render(work, ledger):
     findings = [f for f in ledger["findings"] if f["state"] != "rejected"]
 
     def rows(name, columns, key=False):
-        chosen = [f for f in findings if f["section"] == name and (f.get("key") or not key)]
+        chosen = [f for f in findings if f["section"] == name and (f.get("key") or not key) and not f.get("item")]
         if name in ("timeline",):
             chosen.sort(key=lambda f: f["time"])
         return [[f.get(c, "") for c in columns] + [links(f)] for f in chosen]
@@ -539,7 +696,8 @@ def render(work, ledger):
             return f"{label}: {u['note']}"
         return "OPEN"
 
-    actions = sorted((a for a in ledger["actions"] if a["scope"] == "incident"),
+    seen_again = [r for r in findings + ledger["actions"] if r.get("item")]
+    actions = sorted((a for a in ledger["actions"] if a["scope"] == "incident" and not a.get("item")),
                      key=lambda a: (a["priority"], int(a["id"][1:])))
     lessons = [inc.get(k) or [] for k in ("well", "badly", "lucky")]
     lesson_rows = [[col[n] if n < len(col) else "" for col in lessons] for n in range(max(map(len, lessons)))]
@@ -559,7 +717,10 @@ def render(work, ledger):
         ("6. Root cause and contributing factors", table(["Factor", "Effect", "Evidence"],
                                                          rows("cause", ["title", "text"]))),
         ("7. Current exposure", table(["Item", "State", "Since", "Evidence"],
-                                      rows("exposure", ["title", "text", "time"]))),
+                                      rows("exposure", ["title", "text", "time"]))
+         + table(["Known issue", "Seen again", "Evidence"],
+                 [[f"[{r['item']}](open-items-{'dev' if r.get('list') == 'dev' else 'ops'}.md)", r["text"], links(r)]
+                  for r in seen_again])),
         ("8. Action items",
          table(["ID", "Action", "Owner", "Priority", "Due", "Status", "Evidence"],
                [[a["id"], a["text"] + (f" (`{a['file']}`)" if a.get("file") else ""), a["owner"], a["priority"],
@@ -613,13 +774,15 @@ def main():
             (["--profile"], {"choices": ["quick", "standard"], "required": True}),
             (["--from"], {"dest": "start", "required": True}),
             (["--config"], {"required": True}),
-            (["--budget"], {"type": int, "default": 0}))
+            (["--budget"], {"type": int}))
     command("resume", cmd_resume)
-    command("unit", cmd_unit, (["lane"], {}), (["question"], {}))
+    command("unit", cmd_unit, (["lane"], {}), (["question"], {}),
+            (["--from"], {"dest": "parent"}), (["--why"], {}), (["--where"], {}))
     command("start", cmd_start, (["lane"], {}), (["model"], {}), (["units"], {"nargs": "*"}))
     command("merge", cmd_merge, (["result"], {}))
     command("ask", cmd_ask, (["question"], {}))
-    command("answer", cmd_answer, (["unit"], {}), (["answer"], {}))
+    command("answer", cmd_answer, (["unit"], {}), (["answer"], {}),
+            (["--value"], {"action": "append"}), (["--verdict"], {}))
     command("resource", cmd_resource, (["text"], {}), (["--id"], {}))
     command("next", cmd_next)
     command("brief", cmd_brief)
