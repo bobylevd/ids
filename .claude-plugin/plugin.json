@@ -1,5 +1,5 @@
 {
   "name": "ids",
-  "description": "Parallel read-only agent investigation of security and fraud incidents, looped until every question about the attacker is answered.",
-  "version": "3.1.0"
+  "description": "Agent team investigation of security, fraud and availability alerts: code tools, a verified ledger, and a lead you talk with.",
+  "version": "4.0.0"
 }

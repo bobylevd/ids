@@ -1,0 +1,5 @@
+{
+  "investigator": {"agent": "ids-investigator.md", "model": "anthropic/claude-sonnet-5-5:medium", "args": ["--no-builtin-tools"]},
+  "verifier": {"agent": "ids-verifier.md", "model": "anthropic/claude-opus-5-5:medium", "args": ["--no-builtin-tools"]},
+  "reader": {"agent": "ids-reader.md", "model": "anthropic/claude-haiku-5-5:low", "args": ["--tools", "read"]}
+}

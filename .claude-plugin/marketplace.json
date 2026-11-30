@@ -1,11 +1,13 @@
 {
   "name": "ids",
-  "owner": { "name": "ids" },
+  "owner": {
+    "name": "ids"
+  },
   "plugins": [
     {
       "name": "ids",
       "source": "./",
-      "description": "Parallel read-only agent investigation of security and fraud incidents, looped until every question about the attacker is answered."
+      "description": "Agent team investigation of security, fraud and availability alerts: code tools, a verified ledger, and a lead you talk with."
     }
   ]
 }

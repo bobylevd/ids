@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ids": {
+      "command": "python3",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/skills/ids/scripts/mcp_server.py"]
+    }
+  }
+}
