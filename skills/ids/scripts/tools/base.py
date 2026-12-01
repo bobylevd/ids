@@ -86,12 +86,16 @@ def ip_filter(column, values):
 
 
 def address_forms(value):
-    """Spellings of one IP as ClickHouse stores them: IPv4 one form, IPv6 compressed and exploded."""
+    """Spellings of one IP as stores keep them: IPv4 one form; IPv6 compressed, exploded, and eight groups without
+    leading zeros (Java: 2001:db8:de:0:0:0:6f82:7ed8)."""
     try:
-        address = ipaddress.ip_address(value)
+        address = ipaddress.ip_address(value.strip())
     except ValueError as exc:
         raise SourceError(f'not an IP address: {value}') from exc
-    return [str(address)] if address.version == 4 else [address.compressed, address.exploded]
+    if address.version == 4:
+        return [str(address)]
+    groups = ':'.join(f'{int(group, 16):x}' for group in address.exploded.split(':'))
+    return sorted({address.compressed, address.exploded, groups})
 
 
 def parse(stamp):
@@ -110,8 +114,9 @@ def mask(text):
 class Ctx:
     """One tool call: runs queries, keeps the call record, writes the full result."""
 
-    def __init__(self, tool, args):
+    def __init__(self, tool, args, cap=True):
         self.tool = tool
+        self.cap = cap
         self.args = args
         self.sources = Path(os.environ['IDS_PACK']) / 'sources'
         self.workdir = Path(os.environ['IDS_WORKDIR'])
@@ -122,7 +127,7 @@ class Ctx:
     def sql(self, source, query, limit_s=None):
         """Run one SELECT. Tools pass no limit (their SQL uses the indexes); the raw sql tool passes one."""
         self.queries += 1
-        settings = f' SETTINGS max_execution_time = {limit_s}' if limit_s else ''
+        settings = ' SETTINGS output_format_json_validate_utf8 = 1' + (f', max_execution_time = {limit_s}' if limit_s else '')
         run = subprocess.run([str(self.sources / f'{source}.sh'), query + settings + ' FORMAT JSONEachRow'],
                              capture_output=True, text=True)
         if run.returncode:
@@ -154,8 +159,8 @@ class Ctx:
         return rows
 
     def bound(self, name, rows, limit):
-        """Keep the first `limit` rows in the answer and write all rows to a file."""
-        if len(rows) <= limit:
+        """Keep the first `limit` rows in the answer and write all rows to a file. A call from code mode keeps all rows."""
+        if not self.cap or len(rows) <= limit:
             return {name: rows}
         path = self.workdir / 'results' / f'{self.call_id}-{name}.jsonl'
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -170,8 +175,8 @@ class Ctx:
             handle.write(json.dumps(record) + '\n')
 
 
-def execute(tool, args):
-    ctx = Ctx(tool.name, {k: v for k, v in vars(args).items() if k != 'tool'})
+def execute(tool, args, cap=True):
+    ctx = Ctx(tool.name, {k: v for k, v in vars(args).items() if k != 'tool'}, cap)
     started = time.time()
     try:
         result = tool.run(ctx, args)

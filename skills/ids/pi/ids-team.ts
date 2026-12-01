@@ -1,6 +1,6 @@
 // pi extension: ids teammates in the background. The lead starts investigators, the verifier or the reader as pi RPC
 // child processes and stays free to talk with the user. A teammate's reply arrives in the lead's session when it settles.
-// Investigators and verifiers run without built-in tools: only the ids MCP tools (and codemode, which calls only those).
+// Investigators and verifiers run without built-in tools: only the ids MCP tools.
 import { createWriteStream, existsSync, mkdirSync, readFileSync, realpathSync, type WriteStream } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,7 +50,7 @@ function settle(pi: ExtensionAPI, mate: Mate, status: Mate["status"], note = "")
 async function launch(pi: ExtensionAPI, work: string, role: string, name: string, task: string): Promise<Mate> {
 	const spec = ROLES[role];
 	const system = `${instructions(role)}\n\nYour name is ${name}: sign every ledger record with it. The work dir is ` +
-		`${work}. In this harness the tools are named mcp__ids__ids_help, mcp__ids__ids_run, mcp__ids__ids_file and mcp__ids__ledger.`;
+		`${work}. In this harness the tools are named mcp__ids__ids_help, mcp__ids__ids_run, mcp__ids__ids_code, mcp__ids__ids_file and mcp__ids__ledger.`;
 	const client = new RpcClient({ cliPath: process.argv[1], cwd: work, env: process.env as Record<string, string>,
 		args: ["--no-session", "-ns", "-np", "-nc", ...spec.args, "--model", spec.model, "--system-prompt", system] });
 	mkdirSync(join(work, "team"), { recursive: true });

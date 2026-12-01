@@ -1,6 +1,7 @@
 """MCP server (stdio) for the ids team. Investigators and verifiers have no shell: these tools are all they can run.
 
-Tools: ids_help, ids_run (one ids tool), ids_file (read a file in the work dir), ledger (one ledger command). Every call names a work dir that holds a ledger;
+Tools: ids_help, ids_run (one ids tool), ids_code (one Python script that calls ids tools, code_mode.py), ids_file (read a
+file in the work dir), ledger (one ledger command). Every call names a work dir that holds a ledger;
 ids_help and ids_run use the project pack and environment the lead recorded in that ledger at init. Lead-only actions are refused here:
 `--athena` and `ledger init`.
 """
@@ -12,7 +13,7 @@ import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-IDS, LEDGER = HERE / 'ids.py', HERE / 'ledger.py'
+IDS, CODE, LEDGER = HERE / 'ids.py', HERE / 'code_mode.py', HERE / 'ledger.py'
 TIMEOUT = 3600
 FILE_LINES = 500
 LEAD_ONLY_ARGS = {'--athena'}
@@ -26,6 +27,19 @@ TOOLS = [
      'inputSchema': {'type': 'object', 'required': ['work', 'tool', 'args'],
                      'properties': {'work': {'type': 'string', 'description': 'investigation folder (holds ledger.json)'},
                                     'tool': {'type': 'string'}, 'args': STRINGS}}},
+    {'name': 'ids_code', 'description': (
+        'Run one Python script that calls ids tools as functions and returns only its last expression: use it for '
+        'loops (days, IPs, players), joins between tools and filters on large results. `import ids`, then for example '
+        "ids.cf_ip(ip=['1.2.3.4'], start='2026-11-20 00:00:00', end='2026-11-21 00:00:00'): keyword names are the "
+        'tool options with _ for -, a list fills a multi-value option, True sets a flag. Each function returns the '
+        'full result (no row cap); a failed call raises RuntimeError. Python subset (Monty): json, re, datetime, '
+        'collections, itertools, statistics, math; no files, network or other imports. At most 30 tool calls and '
+        '600 s per script. Return a dict keyed by a value (hour, IP, id), not a list, so evidence picks by key; '
+        'picks split on dots, so write IP keys with _ (1_2_3_4). '
+        'The envelope holds the call id to cite as evidence (tool code) and the ids of the inner calls.'),
+     'inputSchema': {'type': 'object', 'required': ['work', 'code'],
+                     'properties': {'work': {'type': 'string', 'description': 'investigation folder (holds ledger.json)'},
+                                    'code': {'type': 'string', 'description': 'the Python script'}}}},
     {'name': 'ids_file', 'description': 'Read lines of a file inside the work dir, for example a capped result listed in a '
                                         'tool envelope as *_file (results/...jsonl). Returns at most 500 lines per call.',
      'inputSchema': {'type': 'object', 'required': ['work', 'path'],
@@ -56,8 +70,8 @@ def strings(values):
     return values
 
 
-def run(cmd, env=None):
-    out = subprocess.run([sys.executable, *cmd], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT,
+def run(cmd, env=None, script=''):
+    out = subprocess.run([sys.executable, *cmd], input=script, capture_output=True, text=True, timeout=TIMEOUT,
                          env={**os.environ, **(env or {})})
     return (out.stdout or out.stderr).strip(), out.returncode != 0
 
@@ -77,6 +91,9 @@ def call(name, params):
             raise Denied(f"{', '.join(sorted(LEAD_ONLY_ARGS & set(args)))}: only the lead runs this")
         work = work_dir(params['work'])
         return run([str(IDS), params['tool'], *args], {**pack_env(work), 'IDS_WORKDIR': str(work)})
+    if name == 'ids_code':
+        work = work_dir(params['work'])
+        return run([str(CODE)], {**pack_env(work), 'IDS_WORKDIR': str(work)}, params['code'])
     if name == 'ids_file':
         work = work_dir(params['work'])
         path = (work / params['path']).resolve()

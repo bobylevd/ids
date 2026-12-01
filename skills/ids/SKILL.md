@@ -18,7 +18,7 @@ You are the lead. Talk with the user, plan the work, send it to teammates, keep 
 ## Setup
 - Project pack: `<project>/.agents/ids/`. It holds `config.md` (system terms, owners, decisions), `sources/` (one script per data source) and `tools/` (the project's tools and `facts.py`). If it is missing, ask the user for it before you start.
 - Work dir: `<incidents folder from config>/<YYYY-MM-DD>-<slug>/`. `ledger.py init --pack <pack> --env <env>` records the pack and the environment (prod or dev: ask the user when the alert does not say); every tool call of every agent uses them.
-- You run `python3 <skill dir>/scripts/ids.py` and `ledger.py` with Bash (`IDS_PACK`, `IDS_ENV` and `IDS_WORKDIR` set). Teammates have no shell: they use the `ids` MCP tools (`ids_help`, `ids_run`, `ledger`), which refuse `--athena` and `ledger init`.
+- You run `python3 <skill dir>/scripts/ids.py` and `ledger.py` with Bash (`IDS_PACK`, `IDS_ENV` and `IDS_WORKDIR` set). Teammates have no shell: they use the `ids` MCP tools (`ids_help`, `ids_run`, `ids_code`, `ids_file`, `ledger`), which refuse `--athena` and `ledger init`.
 
 ## Dispatch
 - Claude Code: the Agent tool with subagent type `ids:ids-investigator`, `ids:ids-verifier` or `ids:ids-reader`, in the background. Redirect a running teammate with `SendMessage`.
