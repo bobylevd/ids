@@ -3,7 +3,7 @@
 Tools: ids_help, ids_run (one ids tool), ids_code (one Python script that calls ids tools, code_mode.py), ids_file (read a
 file in the work dir), ledger (one ledger command). Every call names a work dir that holds a ledger;
 ids_help and ids_run use the project pack and environment the lead recorded in that ledger at init. Lead-only actions are refused here:
-`--athena` and `ledger init`.
+`--athena`, `ledger init` and `ledger section`.
 """
 import json
 import os
@@ -17,7 +17,7 @@ IDS, CODE, LEDGER = HERE / 'ids.py', HERE / 'code_mode.py', HERE / 'ledger.py'
 TIMEOUT = 3600
 FILE_LINES = 500
 LEAD_ONLY_ARGS = {'--athena'}
-LEAD_ONLY_COMMANDS = {'init'}
+LEAD_ONLY_COMMANDS = {'init', 'section'}
 STRINGS = {'type': 'array', 'items': {'type': 'string'}}
 TOOLS = [
     {'name': 'ids_help', 'description': 'List the ids tools, or the arguments of one tool.',

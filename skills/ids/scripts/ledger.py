@@ -2,18 +2,21 @@
 
 Records: units (questions with a state), evidence (a real tool call and values that code reads from its saved output),
 actors, findings (candidate, then confirmed or rejected by a different agent with evidence and a reason), questions to
-the user. Every write takes a lock and checks every invariant; a write that breaks one is refused.
+the user, report sections (the lead's text for people; each cited finding is confirmed). Every write takes a lock and checks every invariant; a write that breaks one is refused.
 Usage: ledger.py <command> <work dir> [options]. Run ledger.py <command> --help.
 """
 import argparse
 import contextlib
 import fcntl
 import json
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import report  # noqa: E402
 
 KINDS = ('focus', 'actor', 'pivot', 'impact', 'first-seen', 'still-active', 'cause', 'side')
 REQUIRED = ('pivot', 'impact', 'first-seen', 'still-active')
@@ -22,6 +25,7 @@ REASONED = ('blocked', 'deferred', 'out_of_scope')
 ACTOR_STATES = ('suspected', 'confirmed', 'rejected')
 FINDING_KINDS = ('what', 'who', 'impact', 'cause', 'first-seen', 'still-active')
 FINDING_STATES = ('candidate', 'confirmed', 'rejected')
+SECTION_CHARS = 2000
 INDICATORS = ('ip', 'cidr', 'ua', 'ja4', 'host', 'path', 'player', 'operator', 'email_domain', 'order')
 
 
@@ -35,7 +39,7 @@ def stamp():
 
 def empty(title, alert, pack, env):
     return {'title': title, 'alert': alert, 'pack': pack, 'env': env, 'opened': stamp(), 'units': {}, 'evidence': {}, 'actors': {},
-            'findings': {}, 'questions': {}}
+            'findings': {}, 'questions': {}, 'report': {}}
 
 
 def calls(work):
@@ -113,7 +117,35 @@ def check(work, led):
             errors.append(f'{fid}: needs evidence that exists')
         if finding['status'] != 'candidate':
             errors += verdict_errors(fid, finding, led)
+    for name, section in led['report'].items():
+        if name not in report.SECTIONS:
+            errors.append(f'report {name}: section not allowed')
+        if len(section['text']) > SECTION_CHARS:
+            errors.append(f'report {name}: longer than {SECTION_CHARS} characters; keep the detail in the findings')
+        errors += [f'report {name}: {fid} is not a confirmed finding' for fid in sorted(cited(section['text']))
+                   if led['findings'].get(fid, {}).get('status') != 'confirmed']
+        known = numbers(led['alert']).union(*(finding_numbers(led, led['findings'][fid]) for fid in cited(section['text'])
+                                              if fid in led['findings']))
+        unknown = numbers(re.sub(r'\b[A-Z]\d+\b', '', section['text'])) - known
+        if unknown:
+            errors.append(f"report {name}: numbers {', '.join(sorted(unknown, key=int))} are not in the alert or in a finding "
+                          f"that the section cites")
     return errors
+
+
+def numbers(text):
+    return {str(int(n)) for n in re.findall(r'\d+', text)}
+
+
+def finding_numbers(led, finding):
+    """Every number a section can take from a finding: its claim and the picked values of its evidence and verdict."""
+    evidence = finding['evidence'] + (finding['verify']['evidence'] if finding['verify'] else [])
+    picked = [str(item['value']) for e in evidence if e in led['evidence'] for item in led['evidence'][e]['values'].values()]
+    return numbers(' '.join([finding['claim'], *picked]))
+
+
+def cited(text):
+    return set(re.findall(r'\bF\d+\b', text))
 
 
 def verdict_errors(fid, finding, led):
@@ -138,11 +170,11 @@ def edit(work):
         if errors:
             raise Refused('refused, the ledger stays unchanged:\n' + '\n'.join(errors))
         path.write_text(json.dumps(led, indent=1) + '\n')
-        write_report(work, led)
+        write_pages(work, led)
 
 
 def gaps(led):
-    """Coverage the investigation still owes: units missing per active actor, and open work."""
+    """Coverage the investigation still owes: units missing per active actor, open work, and report text."""
     out = []
     for aid, actor in led['actors'].items():
         if actor['status'] == 'rejected':
@@ -151,13 +183,17 @@ def gaps(led):
         out += [f'{aid} ({actor["label"]}): no {kind} unit' for kind in REQUIRED if kind not in have]
     out += [f"{fid}: candidate, not verified" for fid, f in led['findings'].items() if f['status'] == 'candidate']
     out += [f"{qid}: question to the user is open" for qid, q in led['questions'].items() if q['answer'] is None]
+    out += [f'report: no {name} section' for name in report.SECTIONS if name not in led['report']]
+    in_report = set().union(*(cited(s['text']) for s in led['report'].values()))
+    out += [f'{fid}: confirmed, not in the report' for fid, f in led['findings'].items()
+            if f['status'] == 'confirmed' and fid not in in_report]
     return out
 
 
-def write_report(work, led):
-    """report.md follows the ledger: every write regenerates it, so the user can read it during the investigation."""
-    import report
-    (work / 'report.md').write_text(report.render(led, gaps(led), check(work, led)))
+def write_pages(work, led):
+    """Both pages follow the ledger: every write regenerates them, so the user can read them during the investigation."""
+    (work / 'report.md').write_text(report.render_report(led, gaps(led)))
+    (work / 'ledger.md').write_text(report.render_ledger(led, gaps(led), check(work, led)))
 
 
 def cmd_init(a):
@@ -170,7 +206,7 @@ def cmd_init(a):
         raise Refused(f'{pack} has no sources/ or tools/facts.py: give the project pack (<project>/.agents/ids)')
     led = empty(a.title, Path(a.alert).read_text(), str(pack), a.env)
     path.write_text(json.dumps(led, indent=1) + '\n')
-    write_report(a.work, led)
+    write_pages(a.work, led)
     return {'ledger': str(path), 'report': str(a.work / 'report.md')}
 
 
@@ -278,6 +314,12 @@ def cmd_answer(a):
     return {'question': a.question}
 
 
+def cmd_section(a):
+    with edit(a.work) as led:
+        led['report'][a.name] = {'text': a.text.strip(), 'at': stamp()}
+    return {'section': a.name}
+
+
 def cmd_papercut(a):
     record = {'at': stamp(), 'by': a.by, 'kind': a.kind, 'text': a.text, 'call': a.call}
     with open(a.work / 'papercuts.jsonl', 'a') as handle:
@@ -303,8 +345,8 @@ def cmd_show(a):
 
 def cmd_report(a):
     led = json.loads((a.work / 'ledger.json').read_text())
-    write_report(a.work, led)
-    return {'report': str(a.work / 'report.md')}
+    write_pages(a.work, led)
+    return {'report': str(a.work / 'report.md'), 'ledger': str(a.work / 'ledger.md')}
 
 
 def parser():
@@ -345,12 +387,15 @@ def parser():
             opt('--evidence', required=True, **many), opt('--note', required=True))
     command('ask', cmd_ask, 'Record a question to the user.', opt('--question', required=True), opt('--unit'))
     command('answer', cmd_answer, 'Record the user answer.', opt('question'), opt('--answer', required=True))
+    command('section', cmd_section, 'Write one section of report.md, the page for people. It replaces the section.',
+            opt('name', choices=tuple(report.SECTIONS)),
+            opt('--text', required=True, help='short markdown; cite confirmed findings by id, for example (F3)'))
     command('papercut', cmd_papercut, 'Record a tool problem: a missing tool, a wrong or confusing output, a slow source.',
             opt('--kind', required=True, choices=('missing-tool', 'wrong-output', 'confusing-output', 'slow', 'source-error')),
             opt('--text', required=True), opt('--by', required=True), opt('--call', help='call id, when one tool call shows it'))
     command('status', cmd_status, 'Open units, counts, actors, gaps and invariant errors.')
     command('show', cmd_show, 'Show records by id.', opt('ids', nargs='+'))
-    command('report', cmd_report, 'Write report.md again (every ledger write already does).')
+    command('report', cmd_report, 'Write report.md and ledger.md again (every ledger write already does).')
     return root
 
 

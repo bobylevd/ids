@@ -1,4 +1,4 @@
-"""Render report.md from the ledger records. Nothing in the report comes from outside the ledger."""
+"""Render the two pages of an investigation from the ledger: report.md for people, ledger.md for agents and audit."""
 
 
 def cell(text):
@@ -23,15 +23,36 @@ def cites(led, ids):
     return '; '.join(out)
 
 
-def render(led, gaps, errors):
+SECTIONS = {'summary': 'Summary', 'impact': 'Impact', 'timeline': 'Timeline (UTC)', 'cause': 'Cause',
+            'still-active': 'Still active', 'actions': 'Actions'}
+
+
+def progress(led):
+    findings, units = led['findings'], led['units'].values()
+    return (f"{sum(u['status'] in ('planned', 'in_progress') for u in units)} units open, "
+            f"{sum(u['status'] == 'covered' for u in units)} covered; "
+            f"{sum(f['status'] == 'confirmed' for f in findings.values())} findings confirmed, "
+            f"{sum(f['status'] == 'candidate' for f in findings.values())} waiting for a verifier")
+
+
+def render_report(led, gaps):
+    """The page for people: the lead's sections, each claim cites a confirmed finding of ledger.md."""
+    parts = [f"# {led['title']}", f"Opened {led['opened']} UTC. **Status:** {progress(led)}. "
+             f"Evidence for each finding id: `ledger.md`."]
+    for name, heading in SECTIONS.items():
+        parts += [f'## {heading}', led['report'][name]['text'] if name in led['report'] else '_Not written yet._']
+    parts += ['## Actors', table(['Id', 'Actor', 'Status'], [(a, x['label'], x['status']) for a, x in led['actors'].items()])]
+    parts += ['## Open questions', '\n'.join(f"- {q}: {x['question']}" for q, x in led['questions'].items()
+                                             if x['answer'] is None) or '_None._']
+    parts += ['## Gaps', '\n'.join(f'- {g}' for g in gaps) or '_None._']
+    return '\n\n'.join(parts) + '\n'
+
+
+def render_ledger(led, gaps, errors):
     findings = led['findings']
     confirmed = {f: x for f, x in findings.items() if x['status'] == 'confirmed'}
-    units = led['units'].values()
-    progress = (f"{sum(u['status'] in ('planned', 'in_progress') for u in units)} units open, "
-                f"{sum(u['status'] == 'covered' for u in units)} covered; {len(confirmed)} findings confirmed, "
-                f"{sum(f['status'] == 'candidate' for f in findings.values())} waiting for a verifier")
-    parts = [f"# {led['title']}", f"Opened {led['opened']} UTC. Generated from `ledger.json` at every write; every claim "
-             f"cites evidence.", f"**Status:** {progress}.",
+    parts = [f"# {led['title']}: ledger", f"Opened {led['opened']} UTC. Generated from `ledger.json` at every write; every claim "
+             f"cites evidence.", f"**Status:** {progress(led)}.",
              '## Alert', '```\n' + led['alert'].strip() + '\n```']
     parts += ['## Actors', table(['Id', 'Label', 'Status', 'Indicators'],
                                  [(a, x['label'], x['status'], indicators(x)) for a, x in led['actors'].items()])]
