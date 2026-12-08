@@ -1,6 +1,6 @@
 ---
 name: ids
-description: Investigates a security, fraud or availability alert with a team of agents. Finds the actor, what it did, its impact, when it started and whether it continues. Code tools run the queries; a ledger keeps every claim tied to a tool run, and a second agent re-runs each finding before it counts. The user stays in the loop and can redirect the team at any time. Use when the user reports an alert, an attack, abuse, a flood, a leak, or asks "what happened" or "what did we miss".
+description: Investigates a security, fraud or availability alert with a team of agents. Finds the actor, what it did, its impact, when it started and whether it continues. Code tools run the queries; a ledger keeps every claim tied to a tool run, and a second agent re-runs each finding before it counts. The user stays in the loop and can redirect the team at any time. Use when the user reports an alert, an attack, abuse, a flood, a leak, or asks "what happened" or "what did we miss". Use also when the user asks one more question about an incident that has a work dir.
 ---
 
 # ids
@@ -28,11 +28,19 @@ You are the lead. Talk with the user, plan the work, send it to teammates, keep 
 1. `ledger.py init` with the alert and the pack. Tell the user the path of `report.md`: every ledger write regenerates it, so it shows the investigation as it goes. Write the `summary` section at once: what the alert says and what you check first. Add a `focus` unit: which host, path or service, and which window carry the alert.
 2. Add an `actor` unit: which traffic group, account or principal causes it. Add each actor with `ledger.py actor` and its indicators.
 3. Run `ledger.py status`. Each actor gap is a unit to plan: every actor needs `pivot`, `impact`, `first-seen` and `still-active` units; add `cause` when a flaw is likely.
-4. Dispatch planned units to investigators in parallel, a few related units per agent. Give each agent a unique name (`inv-1`, `inv-2`, `ver-1`; never reuse one) to sign its ledger records, the unit ids, the work dir and what is known so far.
+4. Dispatch planned units to investigators in parallel, a few related units per agent. Give each agent a unique name that starts with the incident slug (`kycaid-inv-1`, `kycaid-ver-1`; never reuse one) to sign its ledger records, the unit ids, the work dir and what is known so far.
 5. When an agent replies, read the units it closed (`ledger.py show`). Add the actors, indicators and follow-up units it proposes. A new indicator opens new pivot units.
 6. Write each claim as a candidate (`ledger.py finding`) that cites evidence with picked values. When an actor's units are covered, send all its candidates to one verifier.
 7. When a verifier replies, update the report sections that its verdicts change (see Report).
-8. Repeat until `ledger.py status` shows no open units and no gaps. Then give the user a short verdict; `report.md` is already up to date.
+8. Repeat until `ledger.py status` shows no open units and no gaps. Then run `ledger.py finish` and give the user a short verdict; `report.md` is already up to date.
+
+## After finish
+The investigation stays open to the user. A question or a request about the incident after `ledger.py finish` is a new unit (`ledger.py unit --origin user`), and the new unit opens the ledger again. Dispatch it to a new investigator, send its candidates to a verifier, update the report sections, and run `ledger.py finish` again. In a new session, read `ledger.md` in the work dir first, set `IDS_PACK` and `IDS_ENV` from `ledger.json`, and continue the agent names from the last number. Answer from your own tool run only when the ledger already holds the answer.
+
+## Corrections
+- An indicator that does not belong to an actor: `ledger.py actor --id A1 --drop ip=1.2.3.4`.
+- A confirmed finding that is wrong: file the right claim, get it confirmed, then `ledger.py supersede F3 --by-finding F9 --note "<why>"`. Rewrite the report sections that cite F3 first.
+- A blocked or deferred unit that can go on, or a unit of an agent that stopped: `ledger.py reopen U7`, then dispatch it again.
 
 ## Report
 The work dir holds two pages. `ledger.md` is for agents and audit: code writes it from the ledger with every claim, evidence value and unit. `report.md` is for people: you write its six sections with `ledger.py section <name> --text "<markdown>"`, and each call replaces that section.

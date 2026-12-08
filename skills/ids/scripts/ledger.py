@@ -9,7 +9,9 @@ import argparse
 import contextlib
 import fcntl
 import json
+import os
 import re
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,7 +26,8 @@ UNIT_STATES = ('planned', 'in_progress', 'covered', 'blocked', 'deferred', 'out_
 REASONED = ('blocked', 'deferred', 'out_of_scope')
 ACTOR_STATES = ('suspected', 'confirmed', 'rejected')
 FINDING_KINDS = ('what', 'who', 'impact', 'cause', 'first-seen', 'still-active')
-FINDING_STATES = ('candidate', 'confirmed', 'rejected')
+FINDING_STATES = ('candidate', 'confirmed', 'rejected', 'superseded')
+REOPENABLE = ('in_progress', 'blocked', 'deferred', 'out_of_scope')
 SECTION_CHARS = 2000
 INDICATORS = ('ip', 'cidr', 'ua', 'ja4', 'host', 'path', 'player', 'operator', 'email_domain', 'order')
 
@@ -39,7 +42,7 @@ def stamp():
 
 def empty(title, alert, pack, env):
     return {'title': title, 'alert': alert, 'pack': pack, 'env': env, 'opened': stamp(), 'units': {}, 'evidence': {}, 'actors': {},
-            'findings': {}, 'questions': {}, 'report': {}}
+            'findings': {}, 'questions': {}, 'report': {}, 'closed': None}
 
 
 def calls(work):
@@ -52,11 +55,23 @@ def output(work, call):
     return json.loads((work / 'calls' / f'{call}.json').read_text())
 
 
+PATH_PART = re.compile(r'\[([^=\]]+)=([^\]]*)\]|"([^"]+)"|([^.\["]+)')
+
+
 def pick(envelope, path):
-    """Read one value from a tool envelope by a dotted path, for example result.top_ips.0.ip."""
+    """Read one value from a tool envelope by a dotted path, for example result.top_ips.0.ip. A key that holds a dot goes
+    in double quotes (result.value."r9bet.io".requests). [column=value] takes the one row of a list with that value
+    (result.rows.[hour=2026-11-17 19].requests)."""
     value = envelope
-    for part in path.split('.'):
-        value = value[int(part)] if isinstance(value, list) else value[part]
+    for column, wanted, quoted, plain in PATH_PART.findall(path):
+        if column:
+            rows = [row for row in value if str(row[column]) == wanted]
+            if len(rows) != 1:
+                raise KeyError(f'{len(rows)} rows have {column}={wanted}')
+            value = rows[0]
+        else:
+            part = quoted or plain
+            value = value[int(part)] if isinstance(value, list) else value[part]
     return value
 
 
@@ -76,8 +91,8 @@ def check(work, led):
             errors.append(f"{uid}: actor {unit['actor']} does not exist")
         if unit['origin'] not in ('lead', 'user') and unit['origin'] not in led['units']:
             errors.append(f"{uid}: origin {unit['origin']} is not lead, user or a unit")
-        if state == 'planned' and (owner or unit['evidence'] or unit['reason']):
-            errors.append(f'{uid}: planned has no owner, evidence or reason')
+        if state == 'planned' and (owner or unit['reason']):
+            errors.append(f'{uid}: planned has no owner or reason')
         if state == 'in_progress' and not owner:
             errors.append(f'{uid}: in_progress needs an owner')
         if state == 'covered' and not (owner and unit['evidence'] and unit['answer']):
@@ -204,6 +219,10 @@ def cmd_init(a):
     pack = a.pack.resolve()
     if not ((pack / 'sources').is_dir() and (pack / 'tools' / 'facts.py').is_file()):
         raise Refused(f'{pack} has no sources/ or tools/facts.py: give the project pack (<project>/.agents/ids)')
+    tools = subprocess.run([sys.executable, str(Path(__file__).with_name('ids.py')), '--help'], capture_output=True, text=True,
+                           env={**os.environ, 'IDS_PACK': str(pack), 'IDS_ENV': a.env})
+    if tools.returncode:
+        raise Refused(f'the tools of {pack} do not load with --env {a.env}: {tools.stderr.strip().splitlines()[-1]}')
     led = empty(a.title, Path(a.alert).read_text(), str(pack), a.env)
     path.write_text(json.dumps(led, indent=1) + '\n')
     write_pages(a.work, led)
@@ -216,6 +235,7 @@ def cmd_unit(a):
         led['units'][uid] = {'question': a.question, 'kind': a.kind, 'actor': a.actor, 'origin': a.origin,
                              'status': 'planned', 'owner': None, 'answer': None, 'evidence': [], 'reason': None,
                              'opened': stamp()}
+        led['closed'] = None
     return {'unit': uid}
 
 
@@ -259,6 +279,16 @@ def cmd_close(a):
     return {'unit': a.unit, 'status': a.status}
 
 
+def cmd_reopen(a):
+    with edit(a.work) as led:
+        unit = led['units'][a.unit]
+        if unit['status'] not in REOPENABLE:
+            raise Refused(f"{a.unit} is {unit['status']}, not one of {', '.join(REOPENABLE)}")
+        unit.update(status='planned', owner=None, reason=None)
+        led['closed'] = None
+    return {'unit': a.unit, 'status': 'planned'}
+
+
 def cmd_defer(a):
     with edit(a.work) as led:
         unit = led['units'][a.unit]
@@ -281,6 +311,11 @@ def cmd_actor(a):
         actor['status'] = a.status or actor['status']
         for name, values in indicators(a).items():
             actor['indicators'][name] = sorted(set(actor['indicators'][name]) | set(values))
+        for item in a.drop:
+            name, value = item.split('=', 1)
+            if value not in actor['indicators'].get(name, []):
+                raise Refused(f'{aid} has no {name} {value}')
+            actor['indicators'][name].remove(value)
     return {'actor': aid}
 
 
@@ -299,6 +334,25 @@ def cmd_verify(a):
             raise Refused(f"{a.finding} is {finding['status']}, not candidate")
         finding.update(status=a.verdict, verify={'by': a.by, 'evidence': a.evidence, 'note': a.note, 'at': stamp()})
     return {'finding': a.finding, 'status': a.verdict}
+
+
+def cmd_supersede(a):
+    with edit(a.work) as led:
+        old, new = led['findings'][a.finding], led['findings'][a.by_finding]
+        if old['status'] != 'confirmed' or new['status'] != 'confirmed':
+            raise Refused(f'{a.finding} and {a.by_finding} must both be confirmed')
+        old.update(status='superseded', superseded={'by': a.by_finding, 'note': a.note, 'at': stamp()})
+    return {'finding': a.finding, 'status': 'superseded', 'by': a.by_finding}
+
+
+def cmd_finish(a):
+    with edit(a.work) as led:
+        waiting = [uid for uid, u in led['units'].items() if u['status'] in ('planned', 'in_progress')]
+        missing = [name for name in report.SECTIONS if name not in led['report']]
+        if waiting or missing:
+            raise Refused(f"open units: {', '.join(waiting) or 'none'}; report sections not written: {', '.join(missing) or 'none'}")
+        led['closed'] = stamp()
+    return {'closed': led['closed']}
 
 
 def cmd_ask(a):
@@ -373,18 +427,26 @@ def parser():
     command('evidence', cmd_evidence, 'Attach one tool call as evidence to a unit.', opt('--unit', required=True),
             opt('--call', required=True, help='call id from the tool envelope log'), opt('--by', required=True),
             opt('--summary', required=True),
-            opt('--pick', action='append', default=[], help='name=dotted.path into the tool output, e.g. requests=result.requests'))
+            opt('--pick', action='append', default=[],
+                help='name=path into the tool output: requests=result.requests, n=result.value."r9bet.io".n, '
+                     'c=result.rows.[hour=2026-11-17 19].c'))
     command('close', cmd_close, 'Finish an in-progress unit.', opt('unit'), opt('--status', required=True, choices=('covered', 'blocked')),
             opt('--answer'), opt('--reason'))
+    command('reopen', cmd_reopen, 'Put a blocked, deferred, out-of-scope or in-progress unit back to planned.', opt('unit'))
     command('defer', cmd_defer, 'Set a planned unit aside with a reason.', opt('unit'),
             opt('--status', required=True, choices=('deferred', 'out_of_scope')), opt('--reason', required=True))
-    command('actor', cmd_actor, 'Add an actor or add indicators to it.', opt('--id'), opt('--label'), opt('--status', choices=ACTOR_STATES),
+    command('actor', cmd_actor, 'Add an actor, or add and remove indicators of it.', opt('--id'), opt('--label'),
+            opt('--status', choices=ACTOR_STATES),
+            opt('--drop', action='append', default=[], help='remove one indicator, kind=value, e.g. ip=1.2.3.4'),
             *[opt(f"--{name.replace('_', '-')}", dest=name, **many) for name in INDICATORS])
     command('finding', cmd_finding, 'Add a candidate finding.', opt('--kind', required=True, choices=FINDING_KINDS), opt('--claim', required=True),
             opt('--actor'), opt('--when', help='UTC time the finding is about'), opt('--evidence', required=True, **many))
     command('verify', cmd_verify, 'Verifier verdict on a candidate finding.', opt('finding'),
             opt('--verdict', required=True, choices=('confirmed', 'rejected')), opt('--by', required=True),
             opt('--evidence', required=True, **many), opt('--note', required=True))
+    command('supersede', cmd_supersede, 'Replace a confirmed finding that is wrong by a newer confirmed finding.', opt('finding'),
+            opt('--by-finding', required=True, help='the confirmed finding that replaces it'), opt('--note', required=True))
+    command('finish', cmd_finish, 'Close the investigation: no open units, every report section written.')
     command('ask', cmd_ask, 'Record a question to the user.', opt('--question', required=True), opt('--unit'))
     command('answer', cmd_answer, 'Record the user answer.', opt('question'), opt('--answer', required=True))
     command('section', cmd_section, 'Write one section of report.md, the page for people. It replaces the section.',

@@ -37,7 +37,8 @@ def progress(led):
 
 def render_report(led, gaps):
     """The page for people: the lead's sections, each claim cites a confirmed finding of ledger.md."""
-    parts = [f"# {led['title']}", f"Opened {led['opened']} UTC. **Status:** {progress(led)}. "
+    closed = f"Closed {led['closed']} UTC. " if led['closed'] else ''
+    parts = [f"# {led['title']}", f"Opened {led['opened']} UTC. {closed}**Status:** {progress(led)}. "
              f"Evidence for each finding id: `ledger.md`."]
     for name, heading in SECTIONS.items():
         parts += [f'## {heading}', led['report'][name]['text'] if name in led['report'] else '_Not written yet._']
@@ -66,6 +67,10 @@ def render_ledger(led, gaps, errors):
                                                     for f, x in open_.items()])]
     rejected = {f: x for f, x in findings.items() if x['status'] == 'rejected'}
     parts += ['## Rejected claims', table(['Id', 'Claim', 'Note'], [(f, x['claim'], x['verify']['note']) for f, x in rejected.items()])]
+    superseded = {f: x for f, x in findings.items() if x['status'] == 'superseded'}
+    parts += ['## Superseded claims', table(['Id', 'Claim', 'Replaced by', 'Note'],
+                                            [(f, x['claim'], x['superseded']['by'], x['superseded']['note'])
+                                             for f, x in superseded.items()])]
     units = led['units'].items()
     parts += ['## Coverage', table(['Unit', 'Kind', 'Actor', 'Status', 'Question', 'Answer or reason'],
                                    [(u, x['kind'], x['actor'], x['status'], x['question'], x['answer'] or x['reason'])

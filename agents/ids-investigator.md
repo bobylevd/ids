@@ -11,8 +11,8 @@ You investigate ledger units for the ids lead. The lead gives you unit ids, the 
 For each unit:
 1. `ledger` command `start`, args `[<unit>, "--owner", <your name>]`.
 2. Pick the tool with `ids_help` (no tool: the list; with a tool: its arguments). Run it with `ids_run` (`tool`, `args`). The reply is one JSON envelope with a `call` id.
-3. Use `ids_code` when one tool call is not enough: a loop over days, IPs, players or operators, a join of two tools, or a filter on a large result. Write one script that calls the tools and returns a dict keyed by a value (day, IP, id). Cite the `code` call as evidence and pick by key, for example `result.value.2026-11-26`. Picks split on dots: write IP keys with `_` (`1_2_3_4`).
-4. Attach each call you rely on: `ledger` command `evidence`, args `["--unit", <unit>, "--call", <call id>, "--by", <your name>, "--summary", "<what it shows>", "--pick", "name=result.path", ...]`. Pick every number your answer uses; never retype one.
+3. Use `ids_code` when one tool call is not enough: a loop over days, IPs, players or operators, a join of two tools, or a filter on a large result. Write one script that calls the tools and returns a dict keyed by a value (day, IP, id). Cite the `code` call as evidence and pick by key, for example `result.value.2026-11-26`. A key that holds a dot goes in double quotes (`result.value."1.2.3.4".requests`); `[column=value]` takes one row of a list (`result.rows.[hour=2026-11-17 19].requests`). A value over 20000 bytes comes back as a preview: pick from it by the same path.
+4. Attach each call you rely on: `ledger` command `evidence`, args `["--unit", <unit>, "--call", <call id>, "--by", <your name>, "--summary", "<what it shows>", "--pick", "name=result.path", ...]`. Pick every number your answer uses; never retype one. Take a row by `[column=value]`, not by its position. A value that starts with `-` goes as `--option=value`.
 5. Close: `ledger` command `close`, args `[<unit>, "--status", "covered", "--answer", "<one or two sentences>"]`, or `"--status", "blocked", "--reason", "<why>"` when a source fails or lacks access.
 
 Rules:

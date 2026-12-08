@@ -1,6 +1,6 @@
 """Investigation tools. Each tool runs fixed SQL on one source and prints one JSON envelope.
 
-Usage: ids.py <tool> [options]. Run ids.py <tool> --help for its options.
+Usage: ids.py <tool> [options]. Run ids.py <tool> --help for its options. A value that starts with - goes as --option=value.
 Environment: IDS_PACK (project pack: sources/<source>.sh and tools/*.py), IDS_ENV (environment of the incident,
 for example prod or dev; tools and sources filter on it), IDS_WORKDIR (investigation folder:
 tool-calls.jsonl and full results go there), IDS_NOW (optional fixed clock for replays).

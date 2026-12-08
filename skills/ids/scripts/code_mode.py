@@ -8,7 +8,8 @@ are the tool options with _ for -; a list fills a multi-value option; True sets 
 RuntimeError in the script. The value of the last expression is the answer.
 
 The script is one tool call named `code`: tool-calls.jsonl logs its code and the call ids of the tool calls it made,
-and every inner call is logged as usual. Evidence cites the code call and picks from its result.
+and every inner call is logged as usual. Evidence cites the code call and picks from its result; the saved call holds
+the whole value, also when the reply shows only a preview.
 """
 import contextlib
 import io
@@ -54,9 +55,9 @@ class Session:
             if value is True:
                 argv.append(flag)
             elif isinstance(value, (list, tuple)):
-                argv += [flag, *map(str, value)]
+                argv += [f'{flag}={item}' for item in value]
             else:
-                argv += [flag, str(value)]
+                argv.append(f'{flag}={value}')
         return argv
 
     def run(self, name, options):
@@ -83,16 +84,15 @@ class Session:
         return pydantic_monty.ExternalModule({name.replace('-', '_'): bind(name) for name in self.found})
 
 
-def answer(ctx, value):
-    """The script's value, or, when it is large, a preview and a file with all of it."""
-    text = json.dumps(value, default=str)
+def shown(envelope, saved):
+    """The envelope the agent reads: a large value becomes a preview. The saved call holds all of it for evidence picks."""
+    text = json.dumps(envelope['result']['value'], default=str)
     if len(text) <= RESULT_BYTES:
-        return {'value': value}
-    path = ctx.workdir / 'results' / f'{ctx.call_id}-value.json'
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
-    return {'value_preview': text[:2000], 'value_bytes': len(text), 'value_file': str(path),
-            'note': f'the value is over {RESULT_BYTES} bytes: return less, or read the file'}
+        return envelope
+    result = {'value_preview': text[:2000], 'value_bytes': len(text), 'value_file': str(saved),
+              'note': f'the value is over {RESULT_BYTES} bytes: pick from it by path (result.value...), or return less',
+              'calls': envelope['result']['calls']}
+    return {**envelope, 'result': result}
 
 
 def main():
@@ -106,8 +106,7 @@ def main():
             limits = {'max_feed_duration_secs': SANDBOX_SECONDS, 'max_memory': MAX_MEMORY}
             with pool.checkout(limits=limits, external_modules={'ids': session.module()}) as sandbox:
                 value = sandbox.feed_run(code, print_callback=lambda stream, text: printed.append(text))
-        result = {**answer(ctx, value), 'calls': session.calls}
-        envelope = {'tool': 'code', 'call': ctx.call_id, 'result': result}
+        envelope = {'tool': 'code', 'call': ctx.call_id, 'result': {'value': value, 'calls': session.calls}}
         error = None
     except (pydantic_monty.MontyError, SourceError) as exc:
         error = str(exc)
@@ -117,10 +116,10 @@ def main():
         envelope['printed'] = output[:PRINT_CHARS]
     if session.coverage:
         envelope['coverage'] = sorted(set(session.coverage))
-    out = json.dumps(envelope, separators=(',', ':'), default=str)
     saved = ctx.workdir / 'calls' / f'{ctx.call_id}.json'
     saved.parent.mkdir(parents=True, exist_ok=True)
-    saved.write_text(out)
+    saved.write_text(json.dumps(envelope, separators=(',', ':'), default=str))
+    out = json.dumps(envelope if error else shown(envelope, saved), separators=(',', ':'), default=str)
     ctx.log(time.time() - started, out, error)
     print(out)
     sys.exit(0 if error is None else 1)

@@ -31,6 +31,9 @@ class Tool:
 
 
 def arg(*flags, **kwargs):
+    """One option of a tool. A multi-value option can repeat, so --flag=value works for a value that starts with -."""
+    if kwargs.get('nargs') == '+':
+        kwargs['action'] = 'extend'
     return flags, kwargs
 
 
@@ -108,7 +111,7 @@ def fmt(moment):
 
 def mask(text):
     text = re.sub(r'[\w.+-]+@([\w-]+\.[\w.-]+)', r'***@\1', text)
-    return re.sub(r'\+?\d[\d\s-]{8,}\d', '<phone>', text)
+    return re.sub(r'(?<![\d-])(?!\d{4}-\d\d-\d\d)\+?\d[\d\s-]{8,}\d', '<phone>', text)
 
 
 class Ctx:
